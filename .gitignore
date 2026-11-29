@@ -1,0 +1,31 @@
+data/raw/
+.cache/
+__pycache__/
+*.pyc
+.env
+results/*.parquet
+
+.venv/
+.pytest_cache/
+.hypothesis/
+.ruff_cache/
+.coverage
+*.egg-info/
+
+# derived, regenerable with `make sessions` (sample_ids.json and the reports are committed)
+data/sessions.jsonl
+
+# in-progress report snapshots (superseded by RESULTS.md)
+RESULTS_snapshot*.md
+
+# run artefacts: logs, pid files and machine-specific launch scripts (results/*.md, *.csv, *.png are committed)
+results/*.log
+results/*.err
+results/*.pid
+results/*.ps1
+# stray answer-cache entries from an early probe
+unused/
+# Streamlit / IDE local state
+.streamlit/secrets.toml
+.vscode/
+.idea/

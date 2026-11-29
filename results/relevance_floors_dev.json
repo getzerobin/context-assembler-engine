@@ -1,0 +1,13 @@
+{
+  "split": "dev",
+  "quantile": 75,
+  "winner": "hybrid@0.2",
+  "floors": {
+    "bm25": 1.109,
+    "embedding": 1.332,
+    "hybrid@0.2": 1.277,
+    "hybrid@0.3": 1.248,
+    "hybrid@0.5": 1.196,
+    "hybrid@0.2+cross_encoder": 0.925
+  }
+}

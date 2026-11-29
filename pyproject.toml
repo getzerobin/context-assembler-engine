@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "context-assembler"
+version = "0.1.0"
+description = "Budgeted context assembly for long-running LLM agents"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "pydantic>=2",
+    "pydantic-settings>=2",
+    "tiktoken",
+    "numpy",
+    "sentence-transformers",
+    "rank-bm25",
+    "fastapi",
+    "uvicorn",
+    "streamlit",
+    "httpx",
+    "pandas",
+    "matplotlib",
+    "datasets",
+]
+
+[project.optional-dependencies]
+hf = ["transformers"]
+llm = ["openai", "anthropic"]
+dev = ["hypothesis", "pytest", "pytest-cov", "ruff"]
+
+[tool.setuptools.packages.find]
+include = ["assembler*", "eval*", "service*", "ui*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["data", "results", ".cache"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

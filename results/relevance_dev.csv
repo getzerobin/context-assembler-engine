@@ -1,0 +1,7 @@
+scorer,family,bm25_weight,split,n,gold@2,gold@4,both_gold@4,mrr,floor_z,ms_per_request,winner
+bm25,bm25,,dev,100,0.53,0.695,0.46,0.5467,1.109,31.1,False
+embedding,embedding,0.0,dev,100,0.63,0.785,0.62,0.5936,1.332,28.9,False
+hybrid@0.2,hybrid,0.2,dev,100,0.67,0.775,0.59,0.6104,1.277,26.1,True
+hybrid@0.3,hybrid,0.3,dev,100,0.655,0.775,0.6,0.6055,1.248,24.6,False
+hybrid@0.5,hybrid,0.5,dev,100,0.62,0.75,0.57,0.582,1.196,25.8,False
+hybrid@0.2+cross_encoder,ablation,0.2,dev,100,0.645,0.78,0.6,0.6021,0.925,566.5,False

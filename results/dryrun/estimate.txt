@@ -1,0 +1,1 @@
+{'questions': 500, 'llm_calls': 10000, 'prompt_tokens': 32365500, 'expected_usd': 4.93, 'ceiling_usd_if_every_answer_hits_the_reserve': 5.24, 'price_per_mtok_in_out': (0.15, 0.6)}

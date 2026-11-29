@@ -1,0 +1,13 @@
+split,items,n,ratio,strategy,supporting_sentence_retention,achieved_size,hard_truncated,ms_p50
+dev,gold_paragraphs,200,0.5,truncate_tail,0.364,0.288,0.0,0.08
+dev,gold_paragraphs,200,0.5,truncate_head,0.216,0.388,0.03,0.07
+dev,gold_paragraphs,200,0.5,extractive_bm25,0.48,0.358,0.0,0.27
+dev,gold_paragraphs,200,0.5,summarize_fakellm,0.02,0.138,0.07,0.03
+dev,gold_paragraphs,200,0.5,extractive_hybrid,0.496,0.357,0.0,0.41
+dev,gold_paragraphs,200,0.25,truncate_tail,0.096,0.109,0.0,0.03
+dev,gold_paragraphs,200,0.25,truncate_head,0.072,0.22,0.095,0.05
+dev,gold_paragraphs,200,0.25,extractive_bm25,0.164,0.149,0.0,0.22
+dev,gold_paragraphs,200,0.25,summarize_fakellm,0.0,0.113,0.145,0.03
+dev,gold_paragraphs,200,0.25,extractive_hybrid,0.164,0.149,0.0,0.25
+dev,tool_outputs,199,0.5,json,,0.271,0.0,1.92
+dev,tool_outputs,199,0.25,json,,0.194,0.201,1.96
