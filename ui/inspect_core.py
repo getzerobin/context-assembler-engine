@@ -735,3 +735,123 @@ def auto_system_prompt(
     else:
         rules.append("Be direct: one or two sentences.")
     return intro + context + "\n\nGuidelines:\n" + "\n".join(f"- {r}" for r in rules)
+
+
+# Research inspector: plain-language summaries
+
+METHOD_NAMES: Mapping[str, str] = {
+    "adaptive": "Context Assembler: adaptive",
+    "static": "Context Assembler: fixed shares",
+    "global": "Context Assembler: one shared pool",
+    "truncate_oldest": "Simple: keep the newest",
+    "arrival_order_fill": "Simple: keep in arrival order",
+}
+METHOD_HELP: Mapping[str, str] = {
+    "adaptive": "Splits the budget by what the question needs, then keeps the most useful parts.",
+    "static": "Gives each kind of context a fixed share of the budget.",
+    "global": "Lets all context compete for the whole budget on usefulness alone.",
+    "truncate_oldest": "Drops the oldest context until the rest fits (a common default).",
+    "arrival_order_fill": "Keeps context in the order it arrived until the budget is full.",
+}
+
+
+def method_name(method: str) -> str:
+    return METHOD_NAMES.get(method, method)
+
+
+def evidence_counts(inspection: Inspection) -> tuple[int, int]:
+    """(kept, total) items of evidence: the gold paragraphs and relevant memories of the
+    session (eval-only labels; the assembler never sees them)."""
+    kept = sum(1 for d in inspection.included if d.get("gold"))
+    return kept, kept + sum(1 for d in inspection.dropped if d.get("gold"))
+
+
+def verdict(inspection: Inspection) -> tuple[str, str]:
+    """(level, sentence) for the evidence that survived: level is success, warning or error."""
+    kept, total = evidence_counts(inspection)
+    if total == 0:
+        return "success", "This case has no labelled evidence to check."
+    if kept == total:
+        return "success", (f"All {total} pieces of evidence needed for the answer made it into "
+                           "the prompt, so the model has what it needs.")  # fmt: skip
+    if kept == 0:
+        return "error", (f"None of the {total} pieces of evidence made it into the prompt: the "
+                         "model cannot find the answer.")  # fmt: skip
+    return "warning", (f"Only {kept} of {total} pieces of evidence made it into the prompt: "
+                       "the model may miss the answer.")  # fmt: skip
+
+
+# Ask your documents: what happened, step by step
+
+_PINNED = {Source.system.value, Source.user_turn.value}
+_KIND = {"retrieval": "document chunk", "history": "conversation turn",
+         "memory": "note about the user", "tool": "tool output"}  # fmt: skip
+
+
+@dataclass(frozen=True)
+class Step:
+    title: str
+    detail: str
+    status: str  # "done", "skipped" or "failed"
+
+
+def _n(count: int, noun: str) -> str:
+    return f"{count} {noun}{'' if count == 1 else 's'}"
+
+
+def pipeline_steps(
+    ins: Inspection,
+    scoring: str,
+    answer: Answer | AskBlocked | None,
+    model: str,
+    reason_not_asked: str = "",
+) -> list[Step]:
+    """The four things one "Ask" does, with this run's numbers, in plain words.
+
+    ``scoring`` names the scorer (e.g. "keyword matching (BM25)"); ``answer`` is the model's
+    answer, why it was not given, or None with ``reason_not_asked`` when it was not asked."""
+    rows = [*ins.included, *ins.dropped]
+    candidates = [d for d in rows if d["source"] not in _PINNED]
+    chunks = [d for d in candidates if d["source"] == "retrieval"]
+    other = [d for d in candidates if d["source"] != "retrieval"]
+    orig = lambda d: int(d.get("original_tokens") or d["tokens"])  # noqa: E731
+    read = (f"{_n(len(chunks), 'document chunk')} ({sum(orig(d) for d in chunks):,} tokens)"
+            if chunks else "no document chunks")  # fmt: skip
+    if other:
+        kinds = sorted({_KIND.get(d["source"], d["source"]) for d in other})
+        read += f", plus {_n(len(other), 'other item')} ({', '.join(kinds)})"
+    total = sum(orig(d) for d in candidates)
+    collected = f"{read}: {total:,} tokens in all, to choose from." if other else (
+        f"{read} to choose from.")  # fmt: skip
+    steps = [Step("Collect the context", collected, "done")]
+
+    if ins.method in BASELINES:
+        how = (f"No scoring: the simple method ({method_name(ins.method)}) keeps pieces by "
+               "position only.")  # fmt: skip
+    else:
+        how = f"Scored every piece against your question with {scoring}."
+    steps.append(Step("Rank the pieces by relevance", how, "done"))
+
+    r = ins.result
+    kept = [d for d in ins.included if d["source"] not in _PINNED]
+    comp = sum(d["action"] == "compressed" for d in kept)
+    pinned = sum(d["tokens"] for d in ins.included if d["source"] in _PINNED)
+    fit = (f"The budget is {r.budget:,} tokens. Your question and the system prompt always go "
+           f"in ({pinned:,} tokens); then the best pieces were added until the budget was full: "
+           f"kept {_n(len(kept), 'piece')}"
+           + (f" ({comp} shortened to fit)" if comp else "")
+           + f", left out {len(ins.dropped)}. The prompt is {r.used_tokens:,} tokens, and "
+           f"{r.reserved_output:,} more are kept free for the answer.")  # fmt: skip
+    steps.append(Step("Fit the best pieces into the budget", fit, "done"))
+
+    if isinstance(answer, Answer):
+        took = (f"from the cache (it took {answer.model_seconds:.0f} s the first time)"
+                if answer.cached and answer.model_seconds is not None
+                else f"in {answer.seconds:.0f} s")  # fmt: skip
+        steps.append(Step("Ask the model", f"Sent exactly this prompt to {model}; it answered "
+                          f"{took}.", "done"))  # fmt: skip
+    elif isinstance(answer, AskBlocked):
+        steps.append(Step("Ask the model", f"Not answered: {answer.message}", "failed"))
+    else:
+        steps.append(Step("Ask the model", reason_not_asked or "Not asked.", "skipped"))
+    return steps

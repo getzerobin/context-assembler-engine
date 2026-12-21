@@ -351,3 +351,56 @@ def test_auto_system_prompt_assembles() -> None:
     ins = run_playground(playground_body(q, system, doc, 400, "adaptive", "edges", 32),
                          "adaptive", TOK, SCORER)  # fmt: skip
     assert ins.result.prompt_text.startswith(f"<|im_start|>system\n{system}")
+
+
+# Research inspector: plain-language summaries
+
+from ui.inspect_core import METHOD_HELP, METHOD_NAMES, evidence_counts, verdict  # noqa: E402
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_evidence_counts_match_the_recall_metrics(method: str) -> None:
+    for budget in (600, 1000, 8000):
+        ins = inspect_session(SESSIONS[0], budget, method, TOK, SCORER)
+        kept, total = evidence_counts(ins)
+        g = SESSIONS[0].gold
+        assert total == len(set(g.gold_doc_ids) | set(g.relevant_memory_ids))
+        level, text = verdict(ins)
+        assert level == ("success" if kept == total else "error" if kept == 0 else "warning")
+        assert (f"{kept} of {total}" in text) or level != "warning"
+    assert method in METHOD_NAMES and method in METHOD_HELP
+
+
+# Ask your documents: the steps of one "Ask"
+
+from ui.inspect_core import pipeline_steps  # noqa: E402
+
+
+def test_pipeline_steps_describe_the_run_in_numbers() -> None:
+    rows = document_rows("guide.txt", DOC, TOK, 40)
+    body = playground_body("Which museum is the most visited?", "Be brief.", rows,
+                           400, "adaptive", "edges", 32)  # fmt: skip
+    ins = run_playground(body, "adaptive", TOK, SCORER)
+    steps = pipeline_steps(ins, "keyword matching (BM25)", None, "m", "Not asked here.")
+    assert [s.title for s in steps] == [
+        "Collect the context",
+        "Rank the pieces by relevance",
+        "Fit the best pieces into the budget",
+        "Ask the model",
+    ]
+    assert f"{len(rows)} document chunks" in steps[0].detail
+    assert "keyword matching (BM25)" in steps[1].detail
+    kept = sum(1 for d in ins.included if d["source"] == "retrieval")
+    assert f"kept {kept} piece" in steps[2].detail
+    assert f"left out {len(ins.dropped)}" in steps[2].detail
+    assert f"The prompt is {ins.result.used_tokens:,} tokens" in steps[2].detail
+    assert (steps[3].status, steps[3].detail) == ("skipped", "Not asked here.")
+
+    ok = Answer("Louvre", 10, 10, 2, 1.4, None, False)
+    assert pipeline_steps(ins, "x", ok, "m")[3].status == "done"
+    blocked = AskBlocked("low_memory", "free memory: 1.0 GB")
+    last = pipeline_steps(ins, "x", blocked, "m")[3]
+    assert last.status == "failed" and "free memory" in last.detail
+
+    base = run_playground(body, "truncate_oldest", TOK, SCORER)
+    assert "No scoring" in pipeline_steps(base, "x", None, "m")[1].detail

@@ -53,8 +53,8 @@ from ui.inspect_core import (  # noqa: E402
     DOC_TYPES,
     EXAMPLE_QUESTION,
     EXAMPLE_ROWS,
+    METHOD_HELP,
     METHODS,
-    MIN_FREE_GB,
     OVERHEAD,
     PLAYGROUND_SOURCES,
     REASON_HELP,
@@ -63,6 +63,7 @@ from ui.inspect_core import (  # noqa: E402
     Answer,
     DocumentError,
     Inspection,
+    Step,
     ask_model,
     auto_system_prompt,
     budget_plan_rows,
@@ -70,14 +71,18 @@ from ui.inspect_core import (  # noqa: E402
     document_rows,
     document_title,
     error_parts,
+    evidence_counts,
     filter_sessions,
     inspect_session,
+    method_name,
+    pipeline_steps,
     plan_summary,
     playground_body,
     read_document,
     rows_from_session,
     run_playground,
     session_label,
+    verdict,
 )
 
 # Categorical slots 1-6 of the validated reference palette, in fixed order (light, dark);
@@ -89,12 +94,22 @@ SOURCES = [*SOURCE_ORDER, OVERHEAD]
 st.set_page_config(page_title="Context Assembler", layout="wide", initial_sidebar_state="collapsed")
 
 
+def bm25_only() -> bool:
+    """BM25 alone when asked to, or when sentence-transformers is not installed (hosted app)."""
+    return (os.environ.get("ASSEMBLER_SCORER", "default") == "bm25"
+            or importlib.util.find_spec("sentence_transformers") is None)  # fmt: skip
+
+
+def scoring_label() -> str:
+    if bm25_only():
+        return "keyword matching (BM25)"
+    return "keyword matching (BM25) plus meaning similarity (MiniLM embeddings)"
+
+
 @st.cache_resource(show_spinner="Loading tokenizer and scorer...")
 def resources() -> tuple[Tokenizer, UtilityScorer]:
     tok = default_tokenizer()
-    # BM25 alone when asked to, or when sentence-transformers is not installed (the hosted app)
-    if (os.environ.get("ASSEMBLER_SCORER", "default") == "bm25"
-            or importlib.util.find_spec("sentence_transformers") is None):  # fmt: skip
+    if bm25_only():
         return tok, UtilityScorer(relevance=BM25Scorer())
     return tok, ScoringParams().build(get_settings().CACHE_DIR)
 
@@ -199,41 +214,70 @@ def prompt_html(ins: Inspection) -> str:
 
 
 # sidebar: the request
-sessions, split_of, full_data = sessions_and_splits()
-with st.sidebar:
-    st.caption("Settings for the **Research inspector** tab (HotpotQA sessions).")
-    st.header("Session")
-    split = st.radio(
-        "Split", ["test", "dev", "all"] if full_data else ["all", "test", "dev"], horizontal=True
-    )
-    kind = st.selectbox("Slice", ["all", "bridge", "comparison", "follow_up"])
-    pool = filter_sessions(sessions, split_of, split, kind)
-    session: Session | None = None
-    if pool:
-        session = st.selectbox(
-            f"Session ({len(pool)})",
-            pool,
-            format_func=lambda s: session_label(s, split_of.get(s.gold.hotpot_id, "?")),
+def show_inspector() -> bool:
+    """The Research inspector is for local research use: shown when the full evaluation
+    sessions are built here (``data/sessions.jsonl``, never committed, so never on the hosted
+    app); ``SHOW_INSPECTOR=1`` or ``0`` overrides."""
+    flag = os.environ.get("SHOW_INSPECTOR", "").strip()
+    return flag == "1" if flag in ("0", "1") else SESSIONS_FILE.exists()
+
+
+SHOW_INSPECTOR = show_inspector()
+session: Session | None = None
+if SHOW_INSPECTOR:
+    sessions, split_of, full_data = sessions_and_splits()
+    with st.sidebar:
+        st.caption("Settings for the **Research inspector** tab.")
+        with st.expander("Filter test cases"):
+            split = st.radio(
+                "Data split",
+                ["test", "dev", "all"] if full_data else ["all", "test", "dev"],
+                horizontal=True,
+                help="test: held out for the final results · dev: used while tuning",
+            )
+            kind = st.selectbox(
+                "Question type",
+                ["all", "bridge", "comparison", "follow_up"],
+                help="bridge: needs two linked facts · comparison: compares two things · "
+                "follow_up: a follow-up question in a conversation",
+            )
+        pool = filter_sessions(sessions, split_of, split, kind)
+        session: Session | None = None
+        if pool:
+            session = st.selectbox(
+                f"Test case ({len(pool)})",
+                pool,
+                format_func=lambda s: session_label(s, split_of.get(s.gold.hotpot_id, "?")),
+            )
+        else:
+            st.warning("No test case matches this filter.")
+        preset = st.select_slider(
+            "Prompt budget (tokens)",
+            options=[*BUDGET_PRESETS, "custom"],
+            value=BUDGET_PRESETS[0],
+            help="How much of the context may go into the prompt. Smaller is harder.",
         )
-    else:
-        st.warning("No session matches this filter.")
-    st.header("Inspector")
-    preset = st.select_slider(
-        "Budget", options=[*BUDGET_PRESETS, "custom"], value=BUDGET_PRESETS[0]
-    )
-    budget = (
-        int(st.number_input("Custom budget", 300, 32000, 3000, step=100))
-        if preset == "custom"
-        else int(preset)
-    )
-    method = st.selectbox("Policy / method", METHODS, index=METHODS.index("adaptive"))
-    ordering = st.selectbox("Ordering", sorted(ORDERINGS), index=sorted(ORDERINGS).index("edges"))
-    compare = st.toggle("Compare all methods", value=True)
-    st.caption(
-        "Policies are ours; `truncate_oldest` and `arrival_order_fill` are the baselines "
-        "(ordering does not apply to them). The Ask your documents tab has its own settings "
-        "and can load the session picked here."
-    )
+        budget = (
+            int(st.number_input("Custom budget", 300, 32000, 3000, step=100))
+            if preset == "custom"
+            else int(preset)
+        )
+        method = st.selectbox(
+            "Method",
+            METHODS,
+            index=METHODS.index("adaptive"),
+            format_func=method_name,
+            help="\n".join(f"- **{method_name(m)}**: {METHOD_HELP[m]}" for m in METHODS),
+        )
+        compare = st.toggle("Compare all methods", value=True)
+        with st.expander("More options"):
+            ordering = st.selectbox(
+                "Ordering",
+                sorted(ORDERINGS),
+                index=sorted(ORDERINGS).index("edges"),
+                help="Where the most useful parts go in the prompt (edges: at the start and end, "
+                "where models pay most attention). Does not apply to the simple methods.",
+            )
 
 
 def dropped_table(rows: list[dict[str, object]], height: int = 360) -> None:
@@ -249,13 +293,19 @@ def dropped_table(rows: list[dict[str, object]], height: int = 360) -> None:
 
 
 def inspector_tab(session: Session | None) -> None:
+    st.markdown(
+        "Replays test cases from **HotpotQA**, the benchmark the engine was evaluated on. Each "
+        "case has a question, far more context than fits in the prompt, and a known correct "
+        "answer used only for grading. Pick a case and a budget in the sidebar (**>** at the "
+        "top left) and see whether the evidence needed for the answer survived."
+    )
     if not full_data:
-        st.info(
-            "Showing the 5 test-fixture sessions: `data/sessions.jsonl` is not built. "
-            "Run `make data sessions` (downloads HotpotQA, no LLM) for all 600."
+        st.caption(
+            "Showing the 5 example cases: the full set of 600 is not built here "
+            "(`make data sessions`)."
         )
     if session is None:
-        st.warning("No session matches the sidebar filter.")
+        st.warning("No test case matches the sidebar filter.")
         return
     try:
         ins = run(session, budget, method, ordering)
@@ -264,40 +314,85 @@ def inspector_tab(session: Session | None) -> None:
         return
     r = ins.result
     g = session.gold
-    st.subheader(session.request.query)
-    st.caption(
-        f"Gold answer (eval only): **{g.answer}** · type {g.type} · {g.session_type} · "
-        f"{len(session.request.items)} candidate items, "
-        f"{sum(it.token_count for it in session.request.items):,} tokens"
-    )
+    items = session.request.items
 
-    c = st.columns(6)
-    c[0].metric("Used / budget", f"{r.used_tokens:,} / {r.budget:,}")
-    c[1].metric("Reserved output", r.reserved_output)
-    c[2].metric("Assembly latency", f"{r.latency_ms:.0f} ms")
-    c[3].metric("Gold paragraphs kept", f"{ins.recall['paragraph_recall']:.0%}")
-    c[4].metric("Gold sentences kept", f"{ins.recall['sentence_recall']:.0%}")
-    c[5].metric("Relevant memory kept", f"{ins.recall['memory_recall']:.0%}")
+    with st.container(border=True):
+        st.markdown(f"**Question:** {session.request.query}")
+        st.markdown(f"**Correct answer:** {g.answer}")
+        st.caption("The correct answer is only used for grading; the engine never sees it. "
+                   "Questions are machine-generated, so some read oddly.")  # fmt: skip
+    kept, total = evidence_counts(ins)
+    c = st.columns(3)
+    c[0].metric("Context available", f"{sum(it.token_count for it in items):,} tokens",
+                help=f"{len(items)} pieces: conversation, notes about the user, documents "
+                "and tool output.")  # fmt: skip
+    c[1].metric("Fits in the prompt", f"{r.used_tokens:,} of {r.budget:,} tokens",
+                help="The prompt budget chosen in the sidebar.")  # fmt: skip
+    c[2].metric("Evidence kept", f"{kept} of {total}",
+                help="The paragraphs and notes needed to answer (known from the benchmark) "
+                "that made it into the prompt.")  # fmt: skip
+    level, text = verdict(ins)
+    getattr(st, level)(f"**{method_name(method)}:** {text}")
 
-    st.markdown("#### Tokens per source")
-    methods = METHODS if compare else (method,)
-    rows, table = [], []
-    for m in methods:
-        other = run(session, budget, m, ordering)
-        rows += [{"method": m, "source": s, "tokens": n} for s, n in other.per_source.items() if n]
-        table.append({"method": m, **other.per_source, "used": other.result.used_tokens,
-                      "gold paragraphs kept": other.recall["paragraph_recall"]})  # fmt: skip
-    st.altair_chart(stacked_bar(rows, budget, method), width="stretch")
-    with st.expander("Table view"):
+    if compare:
+        st.markdown("#### How do the methods compare on this case?")
+        rows = []
+        for m in METHODS:
+            other = run(session, budget, m, ordering)
+            k, t = evidence_counts(other)
+            rows.append({"Method": method_name(m), "Evidence kept (%)": 100 * k / t if t else 100,
+                         "Evidence kept": f"{k} of {t}",
+                         "Tokens used": other.result.used_tokens,
+                         "How it works": METHOD_HELP.get(m, "")})  # fmt: skip
+        st.dataframe(
+            pd.DataFrame(rows), hide_index=True, width="stretch",
+            column_config={
+                "Evidence kept (%)": st.column_config.ProgressColumn(
+                    "Evidence kept", min_value=0, max_value=100, format="%.0f%%"),
+                "Evidence kept": st.column_config.TextColumn(""),
+                "How it works": st.column_config.TextColumn(width="large"),
+            },
+        )  # fmt: skip
+
+    st.markdown(f"#### What was left out, and why ({len(ins.dropped)} pieces)")
+    lost = [str(d["id"]) for d in ins.dropped if d["gold"]]
+    if lost:
+        st.warning(f"Evidence left out: {', '.join(lost)} (listed first below).")
+    if ins.dropped:
+        st.dataframe(
+            pd.DataFrame([{"Piece": d["id"], "Kind": d["source"], "Tokens": d["tokens"],
+                           "Evidence?": "yes" if d["gold"] else "", "Why": d["why"]}
+                          for d in ins.dropped]),
+            hide_index=True, width="stretch", height=300, row_height=68,
+            column_config={"Why": st.column_config.TextColumn(width="large")},
+        )  # fmt: skip
+    with st.expander("See the prompt the model would get"):
+        st.caption("In the order the model reads it; evidence is marked.")
+        with st.container(height=520):
+            st.html(prompt_html(ins))
+
+    with st.expander("Details for researchers"):
+        d = st.columns(4)
+        d[0].metric("Reserved for the answer", f"{r.reserved_output} tokens")
+        d[1].metric("Assembly time", f"{r.latency_ms:.0f} ms")
+        d[2].metric("Evidence sentences kept", f"{ins.recall['sentence_recall']:.0%}")
+        d[3].metric("Relevant memory kept", f"{ins.recall['memory_recall']:.0%}")
+        st.caption(f"Case #{session.index}: type {g.type}, {g.session_type}; ordering "
+                   f"{ordering}.")  # fmt: skip
+
+        st.markdown("**Tokens per source**")
+        methods = METHODS if compare else (method,)
+        bars, table = [], []
+        for m in methods:
+            other = run(session, budget, m, ordering)
+            bars += [{"method": m, "source": s, "tokens": n}
+                     for s, n in other.per_source.items() if n]  # fmt: skip
+            table.append({"method": m, **other.per_source, "used": other.result.used_tokens,
+                          "gold paragraphs kept": other.recall["paragraph_recall"]})  # fmt: skip
+        st.altair_chart(stacked_bar(bars, budget, method), width="stretch")
         st.dataframe(pd.DataFrame(table).set_index("method"), width="stretch")
 
-    left, right = st.columns([3, 2])
-    with left:
-        st.markdown(f"#### Ordered prompt ({len(ins.segments)} items)")
-        with st.container(height=640):
-            st.html(prompt_html(ins))
-    with right:
-        st.markdown("#### Budget plan")
+        st.markdown("**Budget plan**")
         plan = plan_summary(ins)
         if plan:
             st.altair_chart(plan_chart(budget_plan_rows(ins)), width="stretch")
@@ -314,28 +409,24 @@ def inspector_tab(session: Session | None) -> None:
                 + (f"- Relevance floor: {exp['relevance_floor']}\n"
                    if "relevance_floor" in exp else "")
             )  # fmt: skip
-            with st.expander("Full plan explanation"):
-                st.json(exp)
+            st.json(exp, expanded=False)
         else:
-            st.info("Baselines have no budget plan: they keep items in a fixed order until full.")
+            st.info("Simple methods have no budget plan: they keep items in a fixed order "
+                    "until full.")  # fmt: skip
 
-        st.markdown(f"#### Dropped ({len(ins.dropped)})")
         if ins.dropped:
+            st.markdown("**Dropped items with scores and reason codes**")
             df = pd.DataFrame(ins.dropped)
             reasons = st.multiselect("Reason", sorted(df["reason"].unique()))
             if reasons:
                 df = df[df["reason"].isin(reasons)]
             dropped_table(df.to_dict("records"))
-            lost = [d["id"] for d in ins.dropped if d["gold"]]
-            if lost:
-                st.warning(f"Dropped ground-truth items: {', '.join(lost)}")
-        with st.expander("What the reasons mean"):
-            st.markdown("\n".join(f"- `{k}`: {v}" for k, v in REASON_HELP.items()))
-
-    with st.expander("Included items (manifest)"):
+        st.markdown("**Reason codes**")
+        st.markdown("\n".join(f"- `{k}`: {v}" for k, v in REASON_HELP.items()))
+        st.markdown("**Included items (manifest)**")
         st.dataframe(pd.DataFrame(ins.included), hide_index=True, width="stretch")
-    if ins.trace:
-        with st.expander(f"Full trace ({r.trace_id})"):
+        if ins.trace:
+            st.markdown(f"**Full trace** ({r.trace_id})")
             st.json(ins.trace, expanded=False)
 
 
@@ -430,23 +521,6 @@ def show_result(ins: Inspection) -> None:
     st.code(r.prompt_text, language=None, height=360)
     st.markdown("**Items**")
     dropped_table(manifest_rows(ins), height=300)
-
-
-def show_answer(out: object) -> None:
-    if out is None:
-        return
-    if isinstance(out, Answer):
-        st.success(out.text or "(empty answer)")
-        c = st.columns(3)
-        c[0].metric("Prompt tokens (Ollama)", "n/a" if out.prompt_tokens is None
-                    else f"{out.prompt_tokens:,}")  # fmt: skip
-        c[1].metric("Used tokens (ours)", f"{out.used_tokens:,}")
-        took = f"{out.seconds:.1f} s"
-        if out.cached and out.model_seconds is not None:
-            took = f"cached ({out.model_seconds:.1f} s originally)"
-        c[2].metric("Time", took)
-    else:
-        st.warning(out.message)  # type: ignore[attr-defined]
 
 
 def _turn_of(v: object) -> int:
@@ -544,20 +618,30 @@ def method_title(method: str) -> str:
     return f"Baseline: {method}" if method in BASELINES else f"Context Assembler ({method})"
 
 
-def show_method(ins: Inspection, answer: object) -> None:
+STEP_ICON = {"done": ":material/check_circle:", "skipped": ":material/remove_circle:",
+             "failed": ":material/error:"}  # fmt: skip
+
+
+def show_method(ins: Inspection, answer: object, steps: list[Step]) -> None:
     st.markdown(f"#### {method_title(ins.method)}")
-    if answer is not None:
-        show_answer(answer)
-    r = ins.result
-    n_comp = sum(d["action"] == "compressed" for d in ins.included)
-    c = st.columns(3)
-    c[0].metric("Prompt tokens / budget", f"{r.used_tokens:,} / {r.budget:,}")
-    c[1].metric("Parts kept", f"{len(ins.included)}", help=f"{n_comp} of them compressed")
-    c[2].metric("Parts left out", f"{len(ins.dropped)}")
-    st.markdown("**What went into the prompt, and what was left out**")
+    if isinstance(answer, Answer):
+        st.markdown("**Answer**")
+        st.success(answer.text or "(empty answer)")
+    st.markdown("**What happened**")
+    st.markdown("\n".join(f"{i}. {STEP_ICON[s.status]} **{s.title}.** {s.detail}"
+                           for i, s in enumerate(steps, 1)))  # fmt: skip
+    st.markdown("**Which parts went into the prompt, and which were left out**")
     dropped_table(manifest_rows(ins), height=300)
     with st.expander("Exact prompt sent to the model"):
-        st.code(r.prompt_text, language=None, height=360)
+        st.code(ins.result.prompt_text, language=None, height=360)
+    if isinstance(answer, Answer):
+        with st.expander("Token check"):
+            c = st.columns(2)
+            c[0].metric(
+                "Prompt tokens counted by the model",
+                "n/a" if answer.prompt_tokens is None else f"{answer.prompt_tokens:,}",
+            )
+            c[1].metric("Prompt tokens counted by us", f"{answer.used_tokens:,}")
 
 
 def playground_tab(session: Session | None) -> None:
@@ -595,26 +679,21 @@ def playground_tab(session: Session | None) -> None:
     st.subheader("2. Ask a question")
     st.text_area("Your question", key="pg_question", height=80,
                  placeholder="e.g. How is the Congestion Index calculated?")  # fmt: skip
-    b = st.columns([1, 1, 4])
+    b = st.columns([1, 5])
     can_answer = model_available()
+    go = b[0].button("Ask" if can_answer else "Build prompt", type="primary", width="stretch")
     if can_answer:
-        ask = b[0].button("Ask", type="primary", width="stretch",
-                          help=f"Build the prompt, then send it to {ANSWER_MODEL}.")  # fmt: skip
-        build = b[1].button(
-            "Build prompt only",
-            width="stretch",
-            help="Show what goes into the prompt without calling the model.",
+        b[1].caption(
+            "Picks the parts of your documents most relevant to the question, fits them into "
+            f"the prompt budget, and sends that prompt to {ANSWER_MODEL}. Steps and timing "
+            "are shown below."
         )
     else:
-        ask = False
-        build = b[0].button(
-            "Build prompt",
-            type="primary",
-            width="stretch",
-            help="Show what goes into the prompt and what is left out.",
+        b[1].caption(
+            "Picks the parts of your documents most relevant to the question and fits them "
+            "into the prompt budget. Model answers are off in this online version (no model "
+            "is installed here); run the app locally with Ollama to get them."
         )
-        b[1].caption("Model answers are off in this online version; run the app locally "
-                     "with Ollama to get them.")  # fmt: skip
     results_box = st.container()
 
     # options, collapsed: they are read before the buttons are acted on below
@@ -626,11 +705,12 @@ def playground_tab(session: Session | None) -> None:
         edited = context_table()
         e = st.columns([1, 1, 3])
         e[0].button("Start over with the example", on_click=_load_example)
-        e[1].button(
-            "Load the sidebar's HotpotQA session", on_click=_load_session, args=(session,),
-            disabled=session is None,
-            help="Research data: copies the session picked in the sidebar into the inputs.",
-        )  # fmt: skip
+        if SHOW_INSPECTOR:
+            e[1].button(
+                "Load the sidebar's HotpotQA session", on_click=_load_session,
+                args=(session,), disabled=session is None,
+                help="Research data: copies the session picked in the sidebar into the inputs.",
+            )  # fmt: skip
     with st.expander("System prompt"):
         auto_sys = st.toggle(
             "Write it automatically", key="pg_auto_sys",
@@ -670,22 +750,40 @@ def playground_tab(session: Session | None) -> None:
             "Count tokens with", tok_names, key="pg_tok",
             help=f"{QWEN} matches the answering model, so our count equals Ollama's.",
         )  # fmt: skip
+        prompt_only = st.checkbox(
+            "Only build the prompt (don't ask the model)", key="pg_prompt_only",
+            disabled=not can_answer,
+            help="Faster: shows what would be sent, without waiting for an answer.",
+        )  # fmt: skip
         pg_compare = st.checkbox(f"Also show the simple baseline ({BASELINE}) side by side",
                                  key="pg_compare")  # fmt: skip
 
-    if ask or build:
+    asking = can_answer and not prompt_only
+    if go:
         ss.pop("pg_answers", None)
-        try:
-            tok = playground_tokenizer(tok_name)
-            body = playground_body(ss.pg_question, system, edited.to_dict("records"),
-                                   pg_budget, pg_policy, pg_order, reserve)  # fmt: skip
-            _, scorer = resources()
-            out = {"main": run_playground(body, pg_policy, tok, scorer)}
-            if pg_compare:
-                out["base"] = run_playground(body, BASELINE, tok, scorer)
-            ss.pg_out = out
-        except AssembleError as exc:
-            ss.pg_out = {"error": error_parts(exc)}
+        with results_box, st.status("Working on your question...", expanded=True) as status:
+            try:
+                st.write("Ranking the parts of your documents and fitting the best into "
+                         f"{pg_budget:,} tokens...")  # fmt: skip
+                tok = playground_tokenizer(tok_name)
+                body = playground_body(ss.pg_question, system, edited.to_dict("records"),
+                                       pg_budget, pg_policy, pg_order, reserve)  # fmt: skip
+                _, scorer = resources()
+                out = {"main": run_playground(body, pg_policy, tok, scorer)}
+                if pg_compare:
+                    out["base"] = run_playground(body, BASELINE, tok, scorer)
+                ss.pg_out = out
+                if asking:
+                    answers = ss.setdefault("pg_answers", {})
+                    for ins in out.values():
+                        st.write(f"Asking {ANSWER_MODEL} ({method_title(ins.method)}): this "
+                                 "can take 30-60 s on a laptop...")  # fmt: skip
+                        answers[ins.method] = ask_model(ins.result, answer_llm())
+                status.update(label="Done", state="complete", expanded=False)
+            except AssembleError as exc:
+                ss.pg_out = {"error": error_parts(exc)}
+                status.update(label="Could not build the prompt", state="error",
+                              expanded=False)  # fmt: skip
 
     with results_box:
         out = ss.get("pg_out")
@@ -696,20 +794,20 @@ def playground_tab(session: Session | None) -> None:
             st.error(f"**{code}**: {message}")
             return
         results: list[Inspection] = [out["main"]] + ([out["base"]] if "base" in out else [])
-        answers: dict[str, object] = ss.setdefault("pg_answers", {})
-        if not answers and not ask and can_answer:
-            ask = st.button("Ask the model about this prompt",
-                            help=f"Needs Ollama and at least {MIN_FREE_GB} GB of free "
-                            "memory.")  # fmt: skip
-        if ask:
-            for ins in results:
-                with st.spinner(f"Asking {ANSWER_MODEL} ({ins.method})..."):
-                    answers[ins.method] = ask_model(ins.result, answer_llm())
+        answers: dict[str, object] = ss.get("pg_answers", {})
+        not_asked = (
+            "Model answers are off in this online version." if not can_answer
+            else "You chose to only build the prompt (Settings)." if prompt_only
+            else "Click Ask to get an answer."
+        )  # fmt: skip
         st.divider()
         cols = st.columns(len(results))
         for col, ins in zip(cols, results, strict=True):
             with col:
-                show_method(ins, answers.get(ins.method))
+                answer = answers.get(ins.method)
+                steps = pipeline_steps(ins, scoring_label(), answer,  # type: ignore[arg-type]
+                                       ANSWER_MODEL, not_asked)  # fmt: skip
+                show_method(ins, answer, steps)
         with st.expander("Tokens per source (chart)"):
             bars = [{"method": i.method, "source": src, "tokens": n}
                     for i in results for src, n in i.per_source.items() if n]  # fmt: skip
@@ -718,8 +816,11 @@ def playground_tab(session: Session | None) -> None:
         st.divider()
 
 
-playground, inspector = st.tabs(["Ask your documents", "Research inspector"])
-with playground:
+if SHOW_INSPECTOR:
+    playground, inspector = st.tabs(["Ask your documents", "Research inspector"])
+    with playground:
+        playground_tab(session)
+    with inspector:
+        inspector_tab(session)
+else:
     playground_tab(session)
-with inspector:
-    inspector_tab(session)
