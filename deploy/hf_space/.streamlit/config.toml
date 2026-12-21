@@ -1,0 +1,9 @@
+[server]
+# Spaces show the app inside an iframe on huggingface.co; Streamlit's XSRF check then
+# rejects file uploads (HTTP 403), so it is turned off here (the app has no logins or secrets).
+enableXsrfProtection = false
+enableCORS = false
+maxUploadSize = 50
+
+[browser]
+gatherUsageStats = false

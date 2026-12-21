@@ -315,6 +315,10 @@ class CachedLLM:
         )
         return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
+    def has(self, messages: Sequence[ChatMessage], max_tokens: int) -> bool:
+        """Whether this request's answer is already cached (no model call needed)."""
+        return (self.dir / f"{self._key(messages, max_tokens)}.json").exists()
+
     def complete(self, messages: Sequence[ChatMessage], max_tokens: int) -> Completion:
         path = self.dir / f"{self._key(messages, max_tokens)}.json"
         if path.exists():

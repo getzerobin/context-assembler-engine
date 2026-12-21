@@ -25,6 +25,7 @@ dependencies = [
 
 [project.optional-dependencies]
 hf = ["transformers"]
+pdf = ["pypdf"]
 llm = ["openai", "anthropic"]
 dev = ["hypothesis", "pytest", "pytest-cov", "ruff"]
 

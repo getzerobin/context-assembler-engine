@@ -1,0 +1,13 @@
+# Streamlit Community Cloud installs this (it looks next to the entrypoint, ui/app.py, first).
+# Lean on purpose: no sentence-transformers/torch (the app falls back to BM25 scoring), no
+# Ollama (model answers are switched off online), no transformers (token counts use tiktoken).
+streamlit>=1.50
+pandas
+numpy
+altair
+pydantic>=2
+pydantic-settings>=2
+tiktoken
+rank-bm25
+httpx
+pypdf

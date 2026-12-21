@@ -355,3 +355,41 @@ Milestone entries are appended below in order. Each entry covers what was built,
 
 ## Backlog
 - (cleared before M8; see the end of the M7 entry)
+
+## M12 - Inspector playground (2026-12-18)
+
+- **Built.** A Playground tab in `ui/app.py`: question, system prompt and an editable table of items (id, source, role, content, created_at, compressible), prefilled with the README France example or loaded from the sidebar's session; budget, policy, ordering, output reserve and token counter. "Assemble" shows used/budget/reserved, tokens per source, the exact rendered prompt (copyable) and every item's action, reason and score, optionally side by side with `truncate_oldest`. "Ask the model" sends the exact prompt to `ollama:qwen2.5:3b-instruct` (temperature 0, max tokens = reserve) through `eval.llm`'s client and disk cache. Logic lives in `ui/inspect_core.py` (`playground_body`, `rows_from_session`, `run_playground`, `ask_model`).
+- **Decision: one request path.** `POST /assemble`'s body (build items with server-side counts, schema rules, policy params, `pinned_items_do_not_fit`) moved to `service/core.py` (`build_request`, `run_assembly`, `AssembleError`); the endpoint and the playground both call it, so the playground cannot drift from the service. Table token counts are never read. `ask_model` never raises: low free RAM (< 1.5 GB, skipped for cached answers), a prompt + reserve over Ollama's `num_ctx`, a render that differs from `prompt_text`, or a failed call come back as a message.
+- **Display fixes.** The tokens-per-source y axis lost method names to Streamlit's chart theme (`labelOverlap`, `labelFlush`, `labelLimit=100`); the axis now turns those off. The dropped-items "why" column wraps: Streamlit's grid wraps text only when `row_height` > 64 px, so those tables use 68.
+- **Evidence.** `make test-fast`: 316 passed (9 new playground tests: table to body, ignored token counts, the same prompt over HTTP and in-process for every policy, validation errors, session round trip, exact prompt sent to Ollama, cache, never raising). Headless `AppTest` run: assemble, compare, the error path and load-from-session all work; a live ask answered "Paris is the capital of France." with Ollama's prompt tokens = ours (222 = 222, Qwen tokenizer).
+- **Open.** `make lint` fails only on README.md's Python snippet: this ruff version also formats Markdown code blocks (not touched here). The y-axis fix is checked in the chart spec, not yet by eye in a browser.
+
+## M12.1 - Playground document upload (2026-12-21)
+- Built: an "Add documents from files" box in the Playground: `.txt`/`.md`/`.pdf` files become compressible `retrieval` rows, one per chunk (`ui/inspect_core.py`: `read_document`, `chunk_text`, `document_rows`), optionally replacing the table's existing retrieval rows.
+- Decision: chunk on paragraphs, then sentences, then token windows, sized by the selected tokenizer (default 200 tokens), so the engine can keep the relevant part of a long document instead of dropping or truncating it whole.
+- Evidence: 7 new tests (chunks fit and keep every character, ids unique across repeat uploads, read errors, an uploaded doc assembles with the relevant chunk kept); `make test-fast` 323 passed; ruff clean; headless AppTest renders with no exceptions.
+- Open: PDFs need the optional `pypdf` extra (`pip install -e .[pdf]`; pypdf 7.4.2 installed in .venv, checked on a generated text PDF); scanned PDFs have no text layer. AppTest cannot drive `st.file_uploader`, so the upload click itself was not tested end to end.
+
+## M12.2 - Playground auto system prompt (2026-12-21)
+- Built: an "Auto system prompt" toggle in the Playground; `auto_system_prompt(rows, question, titles)` in `ui/inspect_core.py` names the uploaded documents (title = first line of the file, via `document_title`), lists only the kinds of context present in the table, and fits the answer length to the question (how/why/explain -> up to three sentences, else one or two). Uploading a document turns it on; turning it off restores the hand-written prompt.
+- Decision: fixed rules, not an LLM call, so the prompt is instant, deterministic, costs no RAM and is visible before Assemble; the generated text is what gets pinned as the system item.
+- Evidence: 3 new tests (titles and stems, prompt follows documents/context/question, prompt is the rendered system message); headless AppTest with the user's 5-page PDF: toggle switches on after upload, prompt names the document and changes with the question; `make test-fast` 326 passed; ruff clean.
+- Open: the question only changes the answer-length rule; a model-written prompt (per question) would adapt more but costs a model call per assemble.
+
+## M12.3 - "Ask your documents" as the main tab (2026-12-21)
+- Built: the Playground is now the first tab, "Ask your documents", laid out as 1. Add your documents (files are chunked into the table as soon as they are chosen; removing a file removes its rows; the first file replaces the example, the last removal restores it), 2. Ask a question (one primary "Ask" = assemble + answer, plus "Build prompt only"), then the answer, kept/left-out parts and the exact prompt. Table, system prompt and settings moved into collapsed expanders; the HotpotQA tab is "Research inspector" and its sidebar starts collapsed.
+- Decision: keep the uploader in sync with the table (via the uploader's file ids, building on the table's last edits) instead of a separate "Add to table" click, which users missed.
+- Evidence: headless AppTest with the user's PDF: upload -> 21 chunks, example removed, auto system prompt on; "Build prompt only" keeps the Severe-band chunk (966/1000 tokens); "Ask" shows the low-memory warning without crashing; remove/re-add works. `make test-fast` 326 passed; ruff clean.
+- Open: no unit tests for the Streamlit-only upload sync (AppTest cannot drive st.file_uploader; checked with a patched uploader). Public hosting not done: "Ask" depends on a local Ollama.
+
+## M12.4 - Hugging Face Space packaging (2026-12-21)
+- Built: `deploy/hf_space/` (Dockerfile, start.sh, Space README card, .streamlit config) and `make_space.py`, which stages the Space folder (app packages, sessions, fixtures; 40 files, 31.6 MB) for `hf upload`.
+- Decision: one Docker Space running both Ollama (qwen2.5:3b-instruct, the model the app answers with) and Streamlit, so "Ask" works for visitors on the free CPU tier; models are downloaded at build time; CPU-only torch keeps the image small; XSRF is off because Spaces embed the app in an iframe, which otherwise breaks uploads.
+- Evidence: tests/test_deploy.py (2 tests: every Dockerfile COPY source is staged, no caches, LF line endings, refuses to stage inside the project). The image itself has not been built yet (it builds on Hugging Face; too heavy for this laptop's free RAM).
+- Open: not uploaded: on 2026-12-21 Hugging Face refused to create the Space (402: Docker Spaces on free CPU now need a PRO subscription). Kept for a PRO account; the free route is M12.5. Answers on 2 shared vCPUs take about 30-60 s, and concurrent visitors queue.
+
+## M12.5 - Streamlit Community Cloud readiness (2026-12-21)
+- Built: `ui/requirements.txt` (lean: no torch, transformers or Ollama); the app falls back to BM25 scoring when sentence-transformers is missing, offers Qwen token counting only when transformers is installed, and when no Ollama answers (`model_available`, checked every 30 s) shows a single "Build prompt" button and says model answers are off online.
+- Decision: free hosting without the model (user's choice after the Hugging Face 402) rather than a paid model API; prompt building, uploads and the inspector are the parts that work for every visitor.
+- Evidence: fresh Python 3.11 venv with only ui/requirements.txt and Ollama unreachable: headless run of upload (21 chunks), Build prompt (980/1000 tokens, the CI-formula chunk kept), no Ask button, no exceptions; `make test-fast` 328 passed; ruff clean.
+- Open: online scores use BM25 only (the evaluated default is hybrid BM25 + MiniLM), and only the 5 fixture sessions are on GitHub (data/sessions.jsonl is gitignored). Deploying needs the user's Streamlit account.

@@ -26,113 +26,35 @@ survive restarts. Otherwise traces live in a bounded in-memory LRU.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import os
 import threading
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.encoders import jsonable_encoder
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from assembler.assemble import TraceStore, assemble
-from assembler.budget import POLICIES, BudgetError, get_policy
+from assembler.assemble import TraceStore
+from assembler.budget import POLICIES
 from assembler.compress import default_compressors
 from assembler.config import get_settings
-from assembler.order import ORDERINGS, get_ordering
-from assembler.schema import (
-    AssemblyRequest,
-    ChatMessage,
-    CompressionMode,
-    ContextItem,
-    Priority,
-    Source,
-    make_item,
-)
+from assembler.order import ORDERINGS
+from assembler.schema import CompressionMode
 from assembler.scoring import BM25Scorer, ScoringParams, UtilityScorer
 from assembler.tokenizer import Tokenizer, default_tokenizer
-
-# wire schemas
-
-
-class ItemIn(BaseModel):
-    """A candidate context item as sent by a client: no ``token_count`` (the server counts)."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    id: str = Field(min_length=1)
-    source: Source
-    content: str
-    created_at: datetime | int = 0  # wall-clock time, or a turn index (higher = newer)
-    priority: Priority = Priority.scored
-    compressible: bool = False
-    compression_modes: list[CompressionMode] = Field(default_factory=list)
-    metadata: dict[str, Any] = Field(default_factory=dict)
-
-
-class AssembleIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    items: list[ItemIn] = Field(min_length=1)
-    budget: int = Field(gt=0, description="prompt token budget")
-    query: str | None = Field(None, description="default: the pinned user_turn item's content")
-    request_id: str | None = Field(None, description="default: a hash of the request body")
-    model_window: int | None = Field(None, gt=0, description="default: CONTEXT_WINDOW")
-    output_reserve: int | None = Field(None, ge=0, description="default: the policy decides")
-    policy: str = "adaptive"
-    policy_params: dict[str, Any] = Field(default_factory=dict)
-    ordering: str = "edges"
-    seed: int = 42
-    include_prompt: bool = True
-
-
-class IncludedOut(BaseModel):
-    id: str
-    source: str
-    tokens: int
-    score: float | None
-    action: str
-
-
-class DroppedOut(BaseModel):
-    id: str
-    reason: str
-    score: float | None
-
-
-class AssembleOut(BaseModel):
-    trace_id: str
-    budget: int
-    used: int
-    reserved_output: int
-    included: list[IncludedOut]
-    dropped: list[DroppedOut]
-    per_source_tokens: dict[str, int]
-    latency_ms: float
-    tokenizer: str
-    policy: str
-    ordering: str
-    messages: list[ChatMessage] | None = None  # null when include_prompt is false
-    prompt: str | None = None
-
-
-class PolicyOut(BaseModel):
-    name: str
-    description: str
-    params: dict[str, Any]
-
-
-class PoliciesOut(BaseModel):
-    policies: list[PolicyOut]
-    orderings: list[str]
-    default_policy: str
-    default_ordering: str
-
+from service.core import (  # noqa: F401  (the wire schemas are re-exported from here)
+    AssembleError,
+    AssembleIn,
+    AssembleOut,
+    DroppedOut,
+    IncludedOut,
+    ItemIn,
+    PoliciesOut,
+    PolicyOut,
+    run_assembly,
+)
 
 # the app
 
@@ -199,50 +121,13 @@ def create_app(
 
     @app.post("/assemble", response_model=AssembleOut)
     def assemble_endpoint(body: AssembleIn) -> AssembleOut:
-        # 1. server-side token counts and schema rules (pinned user turn, compression modes)
-        try:
-            items: list[ContextItem] = [
-                make_item(tok, **it.model_dump(exclude_unset=False)) for it in body.items
-            ]
-        except (ValidationError, ValueError) as exc:
-            raise HTTPException(422, detail=f"invalid item: {_first_error(exc)}") from exc
-        turns = [it for it in items if it.source is Source.user_turn]
-        query = body.query if body.query is not None else (turns[-1].content if turns else "")
-        try:
-            spec = POLICIES.get(body.policy)
-            unknown = sorted(set(body.policy_params) - set(spec.default_params)) if spec else []
-            if unknown:  # the policy models ignore extra fields; a typo must not pass silently
-                raise ValueError(f"unknown params for policy {body.policy!r}: {unknown}")
-            policy = get_policy(body.policy, **body.policy_params)
-            ordering = get_ordering(body.ordering)
-        except (ValidationError, ValueError, TypeError) as exc:
-            raise HTTPException(422, detail=_first_error(exc)) from exc
-        request_id = body.request_id or _hash_body(body)
-        try:
-            req = AssemblyRequest(
-                request_id=request_id,
-                query=query,
-                items=items,
-                model_window=body.model_window or settings.CONTEXT_WINDOW,
-                budget=body.budget,
-                output_reserve=body.output_reserve,
-                policy=body.policy,
-                seed=body.seed,
-            )
-        except ValidationError as exc:
-            raise HTTPException(422, detail=_first_error(exc)) from exc
-
-        # 2. assemble (the assembler enforces used <= budget and used + reserve <= window)
         scorer, compressors = scoring()
         try:
-            r = assemble(
-                req, tok, policy, scorer=scorer, compressors=compressors, ordering=ordering,
-                trace_store=store,
-            )  # fmt: skip
-        except BudgetError as exc:
-            raise HTTPException(
-                422, detail={"error": "pinned_items_do_not_fit", "message": str(exc)}
-            ) from exc
+            r = run_assembly(
+                body, tok, scorer, compressors, store, default_window=settings.CONTEXT_WINDOW
+            )
+        except AssembleError as exc:
+            raise HTTPException(422, detail=exc.detail) from exc
 
         m = r.manifest()
         return AssembleOut(
@@ -270,19 +155,6 @@ def create_app(
         return out
 
     return app
-
-
-def _first_error(exc: Exception) -> str:
-    if isinstance(exc, ValidationError):
-        e = exc.errors()[0]
-        loc = ".".join(str(x) for x in e.get("loc", ()))
-        return f"{loc}: {e.get('msg')}" if loc else str(e.get("msg"))
-    return str(exc)
-
-
-def _hash_body(body: AssembleIn) -> str:
-    raw = json.dumps(body.model_dump(mode="json"), sort_keys=True, ensure_ascii=False)
-    return "req-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 app = create_app()
