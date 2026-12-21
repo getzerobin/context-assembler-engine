@@ -13,7 +13,7 @@ BUDGETS ?= 1000 2000 4000 8000
 install:
 	test -f $(PY) || test -f $(PY).exe || $(PYTHON311) -m venv .venv
 	$(PY) -m pip install --upgrade pip
-	$(PY) -m pip install -e ".[dev,hf,llm]"
+	$(PY) -m pip install -e ".[dev,hf,llm,pdf]"
 
 test: export HYPOTHESIS_PROFILE := ci
 test:  # Hypothesis profile ci: 500 derandomized examples per property

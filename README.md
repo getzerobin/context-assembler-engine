@@ -9,8 +9,12 @@ the agent and the model. It allocates the budget across sources; ranks, compress
 items; orders them against "lost in the middle"; and returns a prompt that can never overflow,
 plus a manifest of what was kept, compressed or dropped and why.
 
-It ships as three things: a Python library (`assembler/`), a FastAPI service with an inspector
-UI (`service/`, `ui/`), and an evaluation harness on HotpotQA (`eval/`).
+It ships as four things:
+- a Python library (`assembler/`);
+- a FastAPI service (`service/`);
+- a Streamlit app (`ui/`) where you upload your own documents, ask a question and see exactly
+  which parts went into the prompt and why ([Try it](#try-it-ask-your-own-documents));
+- an evaluation harness on HotpotQA (`eval/`).
 
 <p align="center"><img src="results/f1_vs_budget.png" width="640" alt="Answer F1 versus token budget for the assembler policies and the two baselines"></p>
 
@@ -34,17 +38,54 @@ Further reading:
 
 ## Contents
 
-1. [The problem](#the-problem)
-2. [Results](#results)
-3. [How it works](#how-it-works)
-4. [Quickstart](#quickstart)
-5. [Service and inspector](#service-and-inspector)
-6. [Design decisions](#design-decisions)
-7. [Overflow safety](#overflow-safety)
-8. [Evaluation setup](#evaluation-setup)
-9. [How it scales: 8k, 128k, 1M](#how-it-scales-8k-128k-1m)
-10. [Limitations and future work](#limitations-and-future-work)
-11. [Repository map](#repository-map)
+1. [Try it: ask your own documents](#try-it-ask-your-own-documents)
+2. [The problem](#the-problem)
+3. [Results](#results)
+4. [How it works](#how-it-works)
+5. [Quickstart](#quickstart)
+6. [Service and app](#service-and-app)
+7. [Deploying](#deploying)
+8. [Design decisions](#design-decisions)
+9. [Overflow safety](#overflow-safety)
+10. [Evaluation setup](#evaluation-setup)
+11. [How it scales: 8k, 128k, 1M](#how-it-scales-8k-128k-1m)
+12. [Limitations and future work](#limitations-and-future-work)
+13. [Repository map](#repository-map)
+
+## Try it: ask your own documents
+
+```bash
+make install && make ui     # then open http://localhost:8501
+```
+
+1. **Add your documents.** PDF, Markdown or text files. Each file is split into chunks of about
+   200 tokens as soon as you choose it.
+2. **Ask a question** and click **Ask**.
+3. **Read the answer and "What happened"**: four numbered steps with the numbers of this run.
+   For example, for a 5-page dashboard summary (PDF) and *"How is the Congestion Index
+   calculated?"* at the default 1,000-token budget:
+   1. *Collect the context:* 21 document chunks (3,549 tokens) to choose from.
+   2. *Rank the pieces by relevance:* every chunk is scored against the question.
+   3. *Fit the best pieces into the budget:* the question and system prompt always go in
+      (107 tokens); then the best chunks until the budget is full: kept 5, left out 16. The
+      prompt is 976 tokens, and 512 more are kept free for the answer.
+   4. *Ask the model:* the exact prompt goes to `qwen2.5:3b-instruct`, with the time taken, or
+      the reason it was not asked.
+
+   Below that: every chunk that went in or was left out, with the reason, and the exact prompt.
+
+**The answer** comes from a local `qwen2.5:3b-instruct` through [Ollama](https://ollama.com)
+(`ollama pull qwen2.5:3b-instruct`). The app checks free memory first (1.5 GB) and explains
+instead of calling when it is low. Without Ollama, as on the hosted app, the button becomes
+**Build prompt** and everything except the answer still works.
+
+**Three collapsed sections** hold the rest:
+- *Documents and other context (table):* edit, add or delete chunks, or add conversation turns,
+  notes about the user and tool outputs.
+- *System prompt:* written automatically from your documents, the context present and the
+  question, or your own.
+- *Settings:* budget, policy, ordering, answer length, chunk size, token counter, "only build the
+  prompt", and a side-by-side comparison with the `truncate_oldest` baseline.
 
 ## The problem
 
@@ -191,9 +232,9 @@ make lint test          # ruff + full suite, Hypothesis profile "ci" (500 per pr
 # 2. Rebuild RESULTS.md and the plots from the committed result CSVs
 make report
 
-# 3. Service and inspector
+# 3. Service and app
 make serve              # FastAPI on :8000, docs at /docs
-make ui                 # Streamlit inspector on :8501 (5 fixture sessions until step 4)
+make ui                 # Streamlit app on :8501 (the Research inspector tab appears after step 4)
 
 # 4. Rebuild the data and re-run the evaluation
 make data sessions      # download HotpotQA dev (27 MB, sha256-checked) + build the 600 sessions
@@ -220,14 +261,27 @@ from assembler.tokenizer import get_tokenizer
 
 tok = get_tokenizer("o200k_base")  # or "hf:Qwen/Qwen2.5-3B-Instruct", ...
 items = [
-    make_item(tok, id="sys", source=Source.system, content="You are ...",
-              created_at=0, priority=Priority.pinned),
+    make_item(
+        tok,
+        id="sys",
+        source=Source.system,
+        content="You are ...",
+        created_at=0,
+        priority=Priority.pinned,
+    ),
     make_item(tok, id="doc-1", source=Source.retrieval, content="...", created_at=0),
-    make_item(tok, id="q", source=Source.user_turn, content="Who ...?",
-              created_at=99, priority=Priority.pinned),
+    make_item(
+        tok,
+        id="q",
+        source=Source.user_turn,
+        content="Who ...?",
+        created_at=99,
+        priority=Priority.pinned,
+    ),
 ]
-req = AssemblyRequest(request_id="r1", query="Who ...?", items=items,
-                      model_window=128_000, budget=4000)
+req = AssemblyRequest(
+    request_id="r1", query="Who ...?", items=items, model_window=128_000, budget=4000
+)
 result = assemble(req, tok, get_policy("adaptive"))
 result.messages, result.used_tokens, result.manifest()
 ```
@@ -247,7 +301,7 @@ result.messages, result.used_tokens, result.manifest()
 - Re-running resumes from the answer cache.
 - Check progress with `python -m eval.progress [results/<run>]`.
 
-## Service and inspector
+## Service and app
 
 ### Service API (`make serve`, docs at http://localhost:8000/docs)
 
@@ -288,24 +342,56 @@ Environment variables:
 - `ASSEMBLER_LAZY=1` defers loading the scorer.
 - `TRACE_DB=path.sqlite` keeps traces across restarts.
 
-### Inspector (`make ui`, http://localhost:8501)
+### App (`make ui`, http://localhost:8501)
 
-Pick a session (TEST or DEV; bridge, comparison or follow-up), then set the budget (a preset or
-a custom value), the policy or baseline, and the ordering. The page shows:
+**Ask your documents** (the first tab) is described in [Try it](#try-it-ask-your-own-documents).
+It builds the same request as `POST /assemble` and runs it in-process through the same code
+(`service/core.py`), so the server counts every token and any count in the table is ignored.
+Answers are cached by prompt, so asking the same thing twice is instant.
 
-- **Tokens per source:** a stacked bar for every method at the same budget. Template overhead gets
-  its own segment, so the bar sums exactly to the tokens used. A table view is underneath.
-- **The ordered prompt:** each item in position order, colour-coded by source, with compressed
-  items and ground-truth items marked.
-- **The budget plan** (policies only): output reserve, pinned tokens, safety margin, quota vs used
-  per source, and the policy's own explanation (the need it classified and its cues, shares,
-  demand, redistribution, relevance floor).
-- **Dropped items:** each with its reason and what the reason means. Gold items come first, and you
-  can filter by reason.
+**Research inspector** (the second tab) replays the HotpotQA test cases the engine was evaluated
+on. It is shown where the evaluation sessions are built (`data/sessions.jsonl`, after
+`make data sessions`) and hidden otherwise, so the hosted app is the documents page alone;
+`SHOW_INSPECTOR=1` or `0` overrides. Pick a test case, budget and method in the sidebar:
+- **The question and the correct answer.** The answer is used only for grading; the assembler
+  never sees it.
+- **Three numbers and a verdict:** context available, tokens used of the budget, and *evidence
+  kept* (e.g. "2 of 4"), with a green, yellow or red verdict.
+- **How the methods compare** on this case, with plain names and a line on what each does.
+- **What was left out, and why**, evidence first.
+- **Details for researchers** (collapsed): tokens per source for every method, the budget plan
+  and the policy's own explanation, reason codes, the manifest and the full trace.
 
-The inspector runs the assembler in-process and never calls an LLM. Gold labels are eval-only
-ground truth shown for inspection; the assembler never reads them. The logic is in
-`ui/inspect_core.py`, which has no Streamlit dependency and is tested in `tests/test_ui.py`.
+Environment variables for the app: `ASSEMBLER_SCORER=bm25` (keyword scoring only, no embedding
+model; also used automatically when `sentence-transformers` is not installed),
+`SHOW_INSPECTOR`, and `OLLAMA_HOST` (default `http://localhost:11434`). PDF upload needs `pypdf`
+(the `pdf` extra, included in `make install`).
+
+The logic is in `ui/inspect_core.py`, which has no Streamlit dependency and is tested in
+`tests/test_ui.py`.
+
+## Deploying
+
+**Streamlit Community Cloud (free).** Create an app from the GitHub repo with main file
+`ui/app.py` and Python 3.11 (under *Advanced settings*). It installs `ui/requirements.txt`, which
+is deliberately lean, so the hosted app differs from a local run:
+- relevance is BM25 only (no embedding model), and tokens are counted with tiktoken;
+- there is no model, so there are no answers: the button reads **Build prompt**;
+- the Research inspector is hidden (the sessions file is not committed).
+
+Uploaded files are processed in memory and not stored. The app has no login, so don't invite
+visitors to upload confidential documents.
+
+**Hugging Face Space (Docker; needs a PRO account for CPU Spaces).** `deploy/hf_space/` runs the
+app and Ollama with `qwen2.5:3b-instruct` in one container, so answers work (about 30–60 s each
+on the free CPU):
+
+```bash
+python deploy/hf_space/make_space.py ../space     # stage the Space folder (outside the repo)
+hf upload <user>/<space> ../space . --repo-type space
+```
+
+The image builds on Hugging Face and has not been built locally yet.
 
 ## Design decisions
 
@@ -512,8 +598,9 @@ sha256-checked).
   1k and 10/30 at 2k, with no effect on answers.
 - **Near-duplicate gold paragraphs.** In 3.2% of TEST questions dedup merges the two gold
   paragraphs. Paragraph recall counts that as a miss; sentence recall does not.
-- **Service.** No auth or rate limiting, and traces hold full item content, so a shared deployment
-  needs retention and redaction rules.
+- **Service and app.** No auth or rate limiting, and traces hold full item content, so a shared
+  deployment needs retention and redaction rules. The hosted app scores with BM25 only and gives
+  no answers (see [Deploying](#deploying)).
 
 **Future work.**
 - A memory floor in the adaptive policy at small budgets (point 2 under Results).
@@ -528,8 +615,9 @@ sha256-checked).
 |---|---|
 | `assembler/` | The core: `schema.py` (Pydantic v2 types; items can only be built with a tokenizer), `tokenizer.py` (tiktoken and HF, cached counts), `budget.py`, `scoring.py`, `compress.py`, `pack.py`, `order.py`, `template.py`, `assemble.py`, `baselines.py`. Pure and offline: the LLM summariser is injected. |
 | `eval/` | `make_sessions.py` (sampling and sessions), `run_eval.py`, `metrics.py` (official EM/F1), `llm.py` (Ollama/OpenAI/Anthropic clients with a disk cache), `report.py`, `ablations.py`, `tune_weights.py`, `progress.py` |
-| `service/` | FastAPI app (`api.py`) |
-| `ui/` | Streamlit inspector: `inspect_core.py` (pure logic) and `app.py` |
+| `service/` | FastAPI app (`api.py`) and the request path it shares with the Streamlit app (`core.py`) |
+| `ui/` | Streamlit app (`app.py`: Ask your documents, Research inspector); `inspect_core.py` (pure, tested logic: request building, upload chunking, the automatic system prompt, the step summary, the inspector's verdicts); `requirements.txt` (the hosted install) |
+| `deploy/` | `hf_space/`: Dockerfile, start script and staging script for a Hugging Face Space |
 | `tests/` | unit tests, the Hypothesis property suite (`test_properties.py`), pinned counterexamples (`test_regressions.py`) |
 | `results/` | committed result CSVs, plots, `ablations.md` and the M9 notes |
 | `docs/` | [`WALKTHROUGH.md`](docs/WALKTHROUGH.md): a 10-minute demo script and likely questions |
