@@ -9,7 +9,7 @@ only. Neither scores anything (decision scores are ``None``; kept items have rea
   chronological order and cut from the top (the oldest items) until it fits. One deliberate
   difference: pinned items (system prompt, safety rules, current user turn) are never cut.
   Today's behaviour can cut the system prompt itself; keeping it makes the comparison fair
-  (and conservative for us). The README notes this.
+  (and conservative for us). docs/TECHNICAL.md (Limitations) notes this.
 * :func:`arrival_order_fill` walks the items in arrival (request) order and includes each one
   if it still fits, skipping those that do not.
 

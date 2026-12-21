@@ -9,7 +9,7 @@ then counts tokens with the matching Hugging Face tokenizer ``hf:Qwen/Qwen2.5-3B
 and :class:`OllamaChat` sends the assembler's own ChatML render in Ollama's *raw* mode, so the
 model sees byte for byte the prompt whose tokens the assembler counted: budgets are exact.
 For a hosted model whose tokenizer differs (e.g. Claude, whose tokenizer is not public) the
-budgets are approximate; see the README.
+budgets are approximate; see docs/TECHNICAL.md (Limitations).
 """
 
 from __future__ import annotations
